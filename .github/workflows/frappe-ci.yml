@@ -1,0 +1,179 @@
+name: Frappe CI
+
+on:
+  workflow_call:
+    inputs:
+      app:
+        description: Python package name of the app under test
+        type: string
+        required: true
+      frappe-version:
+        type: string
+        default: version-15
+      erpnext-version:
+        type: string
+        default: version-15
+      nz-customisations:
+        description: Install the private NZ Customisations app
+        type: boolean
+        default: false
+      check-integration:
+        description: Run the app's tests.check_nexwave_integration.verify method
+        type: boolean
+        default: false
+    secrets:
+      ci-private-key:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Server Tests
+    if: >-
+      github.repository_owner == 'one-highflyer' &&
+      (github.event_name == 'push' ||
+       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      APP: ${{ inputs.app }}
+      FRAPPE_VERSION: ${{ inputs.frappe-version }}
+      ERPNEXT_VERSION: ${{ inputs.erpnext-version }}
+      INSTALL_NZ: ${{ inputs.nz-customisations }}
+
+    services:
+      redis-cache:
+        image: redis:alpine
+        ports:
+          - 13000:6379
+        options: --health-cmd="redis-cli ping" --health-interval=5s --health-timeout=2s --health-retries=3
+      redis-queue:
+        image: redis:alpine
+        ports:
+          - 11000:6379
+        options: --health-cmd="redis-cli ping" --health-interval=5s --health-timeout=2s --health-retries=3
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: --health-cmd="mariadb-admin ping" --health-interval=5s --health-timeout=2s --health-retries=3
+
+    steps:
+      - name: Validate app name and versions
+        shell: bash
+        run: |
+          [[ "$APP" =~ ^[a-z][a-z0-9_]*$ ]] || exit 1
+          [[ "$FRAPPE_VERSION" =~ ^[[:alnum:]][[:alnum:]_.-]*$ ]] || exit 1
+          [[ "$ERPNEXT_VERSION" =~ ^[[:alnum:]][[:alnum:]_.-]*$ ]] || exit 1
+
+      - name: Clone
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          path: ${{ inputs.app }}
+
+      - name: Create a read-only token for the private dependency
+        if: inputs.nz-customisations
+        id: dependency
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.HF_CI_APP_CLIENT_ID }}
+          private-key: ${{ secrets.ci-private-key }}
+          owner: ${{ github.repository_owner }}
+          repositories: erpnext_new_zealand_customizations
+          permission-contents: read
+
+      - name: Check out NZ Customisations
+        if: inputs.nz-customisations
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ${{ github.repository_owner }}/erpnext_new_zealand_customizations
+          ref: main
+          path: erpnext_new_zealand_customizations
+          token: ${{ steps.dependency.outputs.token }}
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: "22"
+          check-latest: true
+
+      - name: Cache pip
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('**/*requirements.txt', '**/pyproject.toml', '**/setup.py', '**/setup.cfg') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+            ${{ runner.os }}-
+
+      - name: Get yarn cache directory path
+        id: yarn-cache-dir-path
+        run: 'echo "dir=$(yarn cache dir)" >> $GITHUB_OUTPUT'
+
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        id: yarn-cache
+        with:
+          path: ${{ steps.yarn-cache-dir-path.outputs.dir }}
+          key: ${{ runner.os }}-yarn-${{ hashFiles('**/yarn.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-yarn-
+
+      - name: Install MariaDB Client
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mariadb-client
+
+      - name: Setup
+        run: |
+          pip install frappe-bench
+          bench init --skip-redis-config-generation --skip-assets --python "$(command -v python)" --frappe-branch "$FRAPPE_VERSION" "$RUNNER_TEMP/frappe-bench"
+          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
+          mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
+
+      - name: Install
+        working-directory: ${{ runner.temp }}/frappe-bench
+        run: |
+          bench get-app https://github.com/frappe/erpnext.git --branch "$ERPNEXT_VERSION"
+          if [ "$INSTALL_NZ" = true ]; then
+            bench get-app erpnext_new_zealand_customizations "$GITHUB_WORKSPACE/erpnext_new_zealand_customizations"
+          fi
+          bench get-app "$APP" "$GITHUB_WORKSPACE/$APP"
+          bench new-site --db-root-password root --admin-password admin test_site
+          bench --site test_site install-app erpnext
+          if [ "$INSTALL_NZ" = true ]; then
+            bench --site test_site install-app erpnext_new_zealand_customizations
+          fi
+          bench --site test_site install-app "$APP"
+        env:
+          CI: "Yes"
+
+      - name: Build app assets
+        working-directory: ${{ runner.temp }}/frappe-bench
+        run: |
+          bench version
+          bench build --app "$APP"
+
+      - name: Verify NexWave dependencies and controller hierarchy
+        if: inputs.check-integration
+        working-directory: ${{ runner.temp }}/frappe-bench
+        run: bench --site test_site execute "${APP}.tests.check_nexwave_integration.verify"
+
+      - name: Run Tests
+        working-directory: ${{ runner.temp }}/frappe-bench
+        run: |
+          bench --site test_site set-config allow_tests true
+          bench --site test_site execute erpnext.setup.utils.before_tests
+          bench --site test_site run-tests --app "$APP"
+        env:
+          TYPE: server
