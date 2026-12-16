@@ -64,12 +64,20 @@ jobs:
       release-private-key: ${{ secrets.HF_RELEASE_APP_PRIVATE_KEY }}
 ```
 
-For a public caller, omit the entire `secrets` block. Configure the caller's
-`release` environment for the `main` branch only. Set its variable
-`HF_PUBLIC_RELEASE_APP_CLIENT_ID` and secret `HF_PUBLIC_RELEASE_APP_PRIVATE_KEY`
-for the App installed on selected public repositories. Never supply a
-private repository's credentials to a public caller. All callers use the
-`release` environment, so check its deployment rules before updating the pin.
+For a public caller, replace the private caller's `secrets` block with
+the following mapping under `jobs.release`.
+
+```yaml
+    secrets:
+      HF_PUBLIC_RELEASE_APP_PRIVATE_KEY: ${{ secrets.HF_PUBLIC_RELEASE_APP_PRIVATE_KEY }}
+```
+
+Restrict the public caller's `release` environment to the `main` branch.
+Store `HF_PUBLIC_RELEASE_APP_CLIENT_ID` as a variable and
+`HF_PUBLIC_RELEASE_APP_PRIVATE_KEY` as a secret in that environment.
+GitHub does not [pass environment secrets automatically](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows#using-inputs-and-secrets-in-a-reusable-workflow).
+Map only the key for the caller's App. Both caller types use the
+`release` environment.
 
 The release job requires a successful main push run from the caller's
 `ci.yml`. It checks the tested commit against main and verifies a reachable

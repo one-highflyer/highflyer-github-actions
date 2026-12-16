@@ -8,6 +8,9 @@ on:
         type: string
         default: 'v[0-9]*'
     secrets:
+      HF_PUBLIC_RELEASE_APP_PRIVATE_KEY:
+        description: Public release App key from the caller's release environment
+        required: false
       release-private-key:
         description: Release App key for private callers only
         required: false
